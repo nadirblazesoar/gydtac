@@ -1,0 +1,109 @@
+//@version=6
+indicator("Dr.krem Opening Gaps (NDOG)", shorttitle = "NDOG Gaps", overlay = true, max_lines_count = 150, max_labels_count = 150, max_boxes_count = 150)
+
+// Draws the last N New Day Opening Gaps like Dr.krem's manual drawings on the NQ Quad layout:
+// gap = 17:00 ET close (last bar before the CME break) -> 18:00 ET open.
+// Named after the trading day it opens, e.g. the gap at 18:00 on Mon 1/12 is "2/12 NDOG".
+// High / Low: solid black lines, pink labels. C.E and quadrants: dashed pink with "0.25 (price)" labels.
+
+// ───────────── Inputs ─────────────
+gG = "Gaps"
+nGaps     = input.int(5, "How many gaps", minval = 1, maxval = 15, group = gG)
+inclNWOG  = input.bool(false, "Include Sunday open (NWOG)", group = gG, tooltip = "Off: only weekday NDOGs. On: the Sunday 18:00 open gap is also drawn, labelled NWOG.")
+minSize   = input.float(0.0, "Min gap size (points)", minval = 0, step = 0.25, group = gG)
+
+gS = "High / Low"
+colHL  = input.color(#000000, "Line color", group = gS)
+wHL    = input.int(2, "Width", minval = 1, maxval = 4, group = gS)
+styHL  = input.string("Solid", "Style", options = ["Solid", "Dashed", "Dotted"], group = gS)
+
+gQ = "Inside levels"
+showCE  = input.bool(true, "C.E (0.5)", group = gQ)
+showQ   = input.bool(true, "Quadrants (0.25 / 0.75)", group = gQ)
+showE   = input.bool(true, "Eighths (0.125 / 0.375 / 0.625 / 0.875)", group = gQ)
+minFib  = input.float(15.0, "Only for gaps bigger than (points)", minval = 0, step = 0.25, group = gQ, tooltip = "Small gaps get only High / Low, like your manual drawings.")
+colQ    = input.color(#E91E63, "Line color", group = gQ)
+styCE   = input.string("Dashed", "C.E style", options = ["Solid", "Dashed", "Dotted"], group = gQ)
+styQ    = input.string("Dashed", "Quadrants style", options = ["Solid", "Dashed", "Dotted"], group = gQ)
+styE    = input.string("Dashed", "Eighths style", options = ["Solid", "Dashed", "Dotted"], group = gQ)
+
+gL = "Labels"
+showLbl = input.bool(true, "Show labels", group = gL)
+colLbl  = input.color(#E91E63, "Label color", group = gL)
+lblSize = input.string("Small", "Label size", options = ["Tiny", "Small", "Normal", "Large"], group = gL)
+showTag = input.bool(true, "Price tags on the price scale (newest gap)", group = gL)
+
+// ───────────── Gap detection ─────────────
+const string NY = "America/New_York"
+
+type Gap
+    float hi
+    float lo
+    int   t
+    string name
+
+var array<Gap> gaps = array.new<Gap>()
+
+if session.isfirstbar and bar_index > 0
+    bool isSun = dayofweek(time, NY) == dayofweek.sunday
+    float a = close[1]
+    float b = open
+    if (inclNWOG or not isSun) and math.abs(a - b) >= minSize
+        // trading day = next weekday after this evening's open
+        int tday = time + 6 * 3600000
+        string nm = str.format_time(tday, "d/M", NY) + (isSun ? " NWOG" : " NDOG")
+        gaps.unshift(Gap.new(math.max(a, b), math.min(a, b), time, nm))
+        if gaps.size() > 15
+            gaps.pop()
+
+// ───────────── Drawing ─────────────
+f_style(s) => s == "Solid" ? line.style_solid : s == "Dotted" ? line.style_dotted : line.style_dashed
+f_size(s)  => s == "Tiny" ? size.tiny : s == "Normal" ? size.normal : s == "Large" ? size.large : size.small
+
+var array<line> lns = array.new<line>()
+var array<box>  bxs = array.new<box>()
+
+f_line(float px, int t0, color c, int w, string st, string txt) =>
+    lns.push(line.new(t0, px, time, px, xloc = xloc.bar_time, extend = extend.right, color = c, style = f_style(st), width = w))
+    if showLbl
+        // Text in an invisible zero-height box extended to the right: right-aligned, it always ends
+        // at the right edge of the chart next to the price scale, at any zoom.
+        bxs.push(box.new(t0, px, time, px, xloc = xloc.bar_time, extend = extend.right, border_color = color.new(c, 100), bgcolor = color.new(c, 100), text = txt, text_color = colLbl, text_size = f_size(lblSize), text_halign = text.align_right, text_valign = text.align_center))
+
+if barstate.islast
+    for l in lns
+        l.delete()
+    for b in bxs
+        b.delete()
+    lns.clear()
+    bxs.clear()
+    int cnt = math.min(nGaps, gaps.size())
+    if cnt > 0
+        for i = 0 to cnt - 1
+            Gap g = gaps.get(i)
+            f_line(g.hi, g.t, colHL, wHL, styHL, g.name + " HIGH")
+            f_line(g.lo, g.t, colHL, wHL, styHL, g.name + " LOW")
+            float rng = g.hi - g.lo
+            if rng >= minFib
+                array<float> lv = array.new<float>()
+                if showCE
+                    lv.push(0.5)
+                if showQ
+                    lv.push(0.25)
+                    lv.push(0.75)
+                if showE
+                    lv.push(0.125)
+                    lv.push(0.375)
+                    lv.push(0.625)
+                    lv.push(0.875)
+                for f in lv
+                    float px = g.hi - rng * f
+                    string txt = f == 0.5 ? "0.5 (" + str.tostring(px, format.mintick) + ") · " + g.name + " C.E" : str.tostring(f) + " (" + str.tostring(px, format.mintick) + ")"
+                    string st = f == 0.5 ? styCE : (f == 0.25 or f == 0.75) ? styQ : styE
+                    f_line(px, g.t, colQ, 1, st, txt)
+
+// Newest gap in the Data Window / price scale
+dTag = showTag ? display.price_scale + display.data_window : display.data_window
+plot(gaps.size() > 0 ? gaps.get(0).hi : na, "NDOG High", colHL, display = dTag)
+plot(gaps.size() > 0 ? gaps.get(0).lo : na, "NDOG Low", colHL, display = dTag)
+plot(gaps.size() > 0 ? (gaps.get(0).hi + gaps.get(0).lo) / 2 : na, "NDOG C.E", colQ, display = display.data_window)

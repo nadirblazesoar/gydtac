@@ -1,0 +1,230 @@
+//@version=6
+indicator("Dr.krem HTF Levels", shorttitle = "HTF Levels", overlay = true, max_lines_count = 200, max_labels_count = 100, max_boxes_count = 100)
+
+// Styled like Dr.krem's manual drawings on the NQ Quad 1h layout:
+// thin blue rays for daily, purple for weekly, teal for monthly, bold dark text at the right edge.
+// Also draws NY Midnight and 8:30 opens (last 3 days) and midnight day dividers, like the ICT Midnight/8:30 indicator.
+
+// ───────────── Inputs ─────────────
+gD = "Daily"
+showD = input.bool(true, "Show daily levels", group = gD)
+nD    = input.int(3, "Days back", minval = 1, maxval = 3, group = gD)
+colD  = input.color(#2962FF, "Line color", group = gD)
+styD  = input.string("Solid", "Style", options = ["Solid", "Dashed", "Dotted"], group = gD)
+wD    = input.int(1, "Width", minval = 1, maxval = 4, group = gD)
+
+gW = "Weekly"
+showW = input.bool(true, "Show weekly levels", group = gW)
+nW    = input.int(3, "Weeks back", minval = 1, maxval = 3, group = gW)
+colW  = input.color(#9C27B0, "Line color", group = gW)
+styW  = input.string("Solid", "Style", options = ["Solid", "Dashed", "Dotted"], group = gW)
+wW    = input.int(1, "Width", minval = 1, maxval = 4, group = gW)
+
+gM = "Monthly"
+showM = input.bool(true, "Show monthly levels", group = gM)
+nM    = input.int(2, "Months back", minval = 1, maxval = 2, group = gM)
+colM  = input.color(#00897B, "Line color", group = gM)
+styM  = input.string("Solid", "Style", options = ["Solid", "Dashed", "Dotted"], group = gM)
+wM    = input.int(1, "Width", minval = 1, maxval = 4, group = gM)
+
+gO = "Midnight & 8:30 opens (replaces ICT Midnight/8:30 indicator)"
+showMO  = input.bool(true, "Show Midnight open", group = gO)
+show830 = input.bool(true, "Show 8:30 open", group = gO)
+nO      = input.int(3, "Days back (incl. today)", minval = 1, maxval = 5, group = gO)
+colO    = input.color(#58A2B0, "Line color", group = gO)
+styMO   = input.string("Dashed", "Midnight style", options = ["Solid", "Dashed", "Dotted"], group = gO)
+sty830  = input.string("Dotted", "8:30 style", options = ["Solid", "Dashed", "Dotted"], group = gO)
+showDiv = input.bool(true, "Show midnight day dividers (vertical)", group = gO)
+styDiv  = input.string("Dashed", "Divider style", options = ["Solid", "Dashed", "Dotted"], group = gO)
+nDiv    = input.int(20, "Dividers to keep", minval = 1, maxval = 60, group = gO)
+
+gL = "Labels"
+showLbl   = input.bool(true, "Show labels", group = gL)
+lblCol    = input.color(#131722, "Label text color", group = gL)
+lblSizeS  = input.string("Normal", "Label size", options = ["Tiny", "Small", "Normal", "Large"], group = gL)
+lblBold   = input.bool(true, "Bold labels", group = gL)
+showScale = input.bool(true, "Show price tags on the price scale", group = gL)
+hideTaken = input.bool(false, "Hide levels already traded through", group = gL, tooltip = "When on, a level disappears once price trades beyond it after it formed.")
+
+// ───────────── Period tracking ─────────────
+// Period tracking: see the notes above trD.update below.
+type Lvl
+    float h
+    int   ht
+    float l
+    int   lt
+
+type Tracker
+    Lvl        cur
+    array<Lvl> done
+
+method update(Tracker t, bool isNew, int keep) =>
+    if isNew and not na(t.cur.h)
+        t.done.unshift(t.cur.copy())
+        if t.done.size() > keep
+            t.done.pop()
+        t.cur := Lvl.new(high, time, low, time)
+    else
+        if na(t.cur.h) or high > t.cur.h
+            t.cur.h  := high
+            t.cur.ht := time
+        if na(t.cur.l) or low < t.cur.l
+            t.cur.l  := low
+            t.cur.lt := time
+    t
+
+var Tracker trD = Tracker.new(Lvl.new(na, na, na, na), array.new<Lvl>())
+var Tracker trW = Tracker.new(Lvl.new(na, na, na, na), array.new<Lvl>())
+var Tracker trM = Tracker.new(Lvl.new(na, na, na, na), array.new<Lvl>())
+
+// Daily = NY midnight to midnight (00:00 ET). The Sunday evening session has no day of its own:
+// it is merged into Friday's range. Weeks and months follow the CME session (week opens Sunday 18:00 ET).
+const string NY = "America/New_York"
+bool newNyDay = dayofmonth(time, NY) != dayofmonth(time[1], NY) and dayofweek(time, NY) != dayofweek.sunday
+trD.update(newNyDay, 3)
+trW.update(timeframe.change("W"), 3)
+trM.update(timeframe.change("M"), 2)
+
+// ───────────── Midnight / 8:30 opens ─────────────
+// Exact 00:00 and 08:30 NY opens. On charts above 1m the 1-minute data inside each bar is read,
+// so the 8:30 open is exact on the 1h chart too.
+type Opn
+    float px
+    int   t
+    bool  is830
+
+var array<Opn> opens = array.new<Opn>()
+
+f_pushOpen(float px, int t, bool is830) =>
+    opens.unshift(Opn.new(px, t, is830))
+    if opens.size() > 12
+        opens.pop()
+
+[ltT, ltO] = request.security_lower_tf(syminfo.tickerid, timeframe.in_seconds() > 60 ? "1" : timeframe.period, [time, open])
+bool lowTf = timeframe.in_seconds() <= 60
+f_scan(int hh, int mm) =>
+    float px = na
+    int   tt = na
+    if lowTf
+        if hour(time, NY) == hh and minute(time, NY) == mm
+            px := open
+            tt := time
+    else
+        for [i, ti] in ltT
+            if hour(ti, NY) == hh and minute(ti, NY) == mm
+                px := ltO.get(i)
+                tt := ti
+                break
+    [px, tt]
+
+[mPx, mT] = f_scan(0, 0)
+[e8Px, e8T] = f_scan(8, 30)
+if not na(mPx)
+    f_pushOpen(mPx, mT, false)
+if not na(e8Px)
+    f_pushOpen(e8Px, e8T, true)
+
+// Vertical day dividers at NY midnight
+var array<line> divs = array.new<line>()
+if showDiv and not na(mT)
+    divs.push(line.new(mT, high, mT, low, xloc = xloc.bar_time, extend = extend.both, color = colO, style = (styDiv == "Solid" ? line.style_solid : styDiv == "Dotted" ? line.style_dotted : line.style_dashed), width = 1))
+    if divs.size() > nDiv
+        divs.shift().delete()
+
+f_style(s) => s == "Solid" ? line.style_solid : s == "Dotted" ? line.style_dotted : line.style_dashed
+f_size(s)  => s == "Tiny" ? size.tiny : s == "Normal" ? size.normal : s == "Large" ? size.large : size.small
+
+f_taken(float px, int t0, bool isHigh) =>
+    bool taken = false
+    int n = 0
+    while n < 5000 and n <= bar_index and time[n] > t0
+        if isHigh ? high[n] > px : low[n] < px
+            taken := true
+            break
+        n += 1
+    taken
+
+// Label names (same wording as the manual drawings)
+f_name(string tf, int i, bool isHigh) =>
+    string hl = isHigh ? "High" : "Low"
+    switch tf
+        "D" => (i == 0 ? "" : str.tostring(i + 1) + "D ") + "Previous Daily " + hl
+        "W" => (i == 0 ? "" : str.tostring(i + 1) + "W ") + (isHigh ? "PWH" : "PWL")
+        => (i == 0 ? "" : str.tostring(i + 1) + "M ") + (isHigh ? "PMH" : "PML")
+
+// ───────────── Drawing ─────────────
+var array<line>  lns = array.new<line>()
+var array<box>   lbs = array.new<box>()
+
+f_draw(float px, int t0, color c, string st, int w, string txt) =>
+    // Line runs from the candle that made the level and is extended to the right, like a horizontal ray.
+    lns.push(line.new(t0, px, time, px, xloc = xloc.bar_time, extend = extend.right, color = c, style = f_style(st), width = w))
+    if showLbl
+        // Text in an invisible zero-height box extended to the right: right-aligned, it always ends
+        // at the right edge of the chart next to the price scale, at any zoom.
+        lbs.push(box.new(t0, px, time, px, xloc = xloc.bar_time, extend = extend.right, border_color = color.new(c, 100), bgcolor = color.new(c, 100), text = txt, text_color = lblCol, text_size = f_size(lblSizeS), text_halign = text.align_right, text_valign = text.align_center, text_formatting = lblBold ? text.format_bold : text.format_none))
+
+f_group(Tracker tr, string tf, bool show, int n, color c, string st, int w) =>
+    if show
+        int cnt = math.min(n, tr.done.size())
+        if cnt > 0
+            for i = 0 to cnt - 1
+                Lvl lv = tr.done.get(i)
+                if not (hideTaken and f_taken(lv.h, lv.ht, true))
+                    f_draw(lv.h, lv.ht, c, st, w, f_name(tf, i, true))
+                if not (hideTaken and f_taken(lv.l, lv.lt, false))
+                    f_draw(lv.l, lv.lt, c, st, w, f_name(tf, i, false))
+
+if barstate.islast
+    for l in lns
+        l.delete()
+    for b in lbs
+        b.delete()
+    lns.clear()
+    lbs.clear()
+    f_group(trM, "M", showM, nM, colM, styM, wM)
+    f_group(trW, "W", showW, nW, colW, styW, wW)
+    f_group(trD, "D", showD, nD, colD, styD, wD)
+    // opens: newest first; keep the ones from the last nO NY calendar days
+    array<string> days = array.new<string>()
+    for o in opens
+        string dkey = str.format_time(o.t, "yyyyMMdd", NY)
+        if not days.includes(dkey)
+            if days.size() >= nO
+                break
+            days.push(dkey)
+        bool want = o.is830 ? show830 : showMO
+        if want
+            string base = o.is830 ? "8:30" : "Midnight"
+            string tag = days.size() == 1 ? base : base + " " + str.format_time(o.t, "dd/MM", NY)
+            f_draw(o.px, o.t, colO, o.is830 ? sty830 : styMO, 1, tag)
+
+// ───────────── Price-scale tags + Data Window values ─────────────
+f_get(Tracker tr, bool show, int n, int i, bool isHigh) =>
+    show and i < n and tr.done.size() > i ? (isHigh ? tr.done.get(i).h : tr.done.get(i).l) : na
+
+dispTag = showScale ? display.price_scale + display.data_window : display.data_window
+plot(f_get(trD, showD, nD, 0, true),  "PDH",  colD, display = dispTag)
+plot(f_get(trD, showD, nD, 0, false), "PDL",  colD, display = dispTag)
+plot(f_get(trD, showD, nD, 1, true),  "2D PDH", colD, display = dispTag)
+plot(f_get(trD, showD, nD, 1, false), "2D PDL", colD, display = dispTag)
+plot(f_get(trD, showD, nD, 2, true),  "3D PDH", colD, display = dispTag)
+plot(f_get(trD, showD, nD, 2, false), "3D PDL", colD, display = dispTag)
+plot(f_get(trW, showW, nW, 0, true),  "PWH",  colW, display = dispTag)
+plot(f_get(trW, showW, nW, 0, false), "PWL",  colW, display = dispTag)
+plot(f_get(trW, showW, nW, 1, true),  "2W PWH", colW, display = dispTag)
+plot(f_get(trW, showW, nW, 1, false), "2W PWL", colW, display = dispTag)
+plot(f_get(trW, showW, nW, 2, true),  "3W PWH", colW, display = dispTag)
+plot(f_get(trW, showW, nW, 2, false), "3W PWL", colW, display = dispTag)
+plot(f_get(trM, showM, nM, 0, true),  "PMH",  colM, display = dispTag)
+plot(f_get(trM, showM, nM, 0, false), "PML",  colM, display = dispTag)
+plot(f_get(trM, showM, nM, 1, true),  "2M PMH", colM, display = dispTag)
+plot(f_get(trM, showM, nM, 1, false), "2M PML", colM, display = dispTag)
+var float lastMid = na
+var float last830 = na
+if not na(mPx)
+    lastMid := mPx
+if not na(e8Px)
+    last830 := e8Px
+plot(lastMid, "Midnight open", colO, display = display.data_window)
+plot(last830, "8:30 open", colO, display = display.data_window)
